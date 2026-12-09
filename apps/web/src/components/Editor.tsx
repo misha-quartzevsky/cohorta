@@ -16,7 +16,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { FloatingMenu } from "@tiptap/react/menus";
-import type { BubbleMenuPluginProps } from "@tiptap/extension-bubble-menu";
 import type { FloatingMenuPluginProps } from "@tiptap/extension-floating-menu";
 import type { EditorView } from "@tiptap/pm/view";
 import { TextSelection } from "@tiptap/pm/state";
@@ -51,6 +50,8 @@ import { ImageBlock } from "./editor/ImageBlock";
 import { NodeTimestamp } from "./editor/NodeTimestamp";
 import { useImageUpload } from "./editor/useImageUpload";
 import { BubbleToolbar } from "./editor/BubbleToolbar";
+import { MobileFormatBar } from "./editor/MobileFormatBar";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { TextMenu } from "./editor/TextMenu";
 import { TableMenu } from "./editor/TableMenu";
 
@@ -72,8 +73,10 @@ interface EditorProps {
    * просмотра — каретка встаёт в эту точку. Читается один раз при mount.
    */
   selectionCoords?: { left: number; top: number } | null;
-  /** Когда задан — в bubble-меню выделения появляется «Сделать задачей». */
+  /** Когда задан — в меню «···» панели форматирования появляется «Сделать задачей». */
   onMakeTask?: (text: string) => void;
+  /** Кнопка «+ Квиз» в панели форматирования (создать квиз или пройти готовый). */
+  onQuiz?: () => void;
 }
 
 export default function Editor({
@@ -85,6 +88,7 @@ export default function Editor({
   autoFocus = true,
   selectionCoords,
   onMakeTask,
+  onQuiz,
 }: EditorProps) {
   // Захватываем координаты клика один раз — последующие изменения игнорируем.
   const selectionCoordsRef = useRef(selectionCoords);
@@ -212,6 +216,9 @@ export default function Editor({
       },
       handleDrop,
       handlePaste: handlePasteCombined,
+      // Курсор не прячется под закреплённой верхней полосой и панелью форматирования.
+      scrollMargin: { top: 88, bottom: 112, left: 0, right: 0 },
+      scrollThreshold: { top: 88, bottom: 112, left: 0, right: 0 },
     }),
     [handleDrop, handlePasteCombined]
   );
@@ -313,34 +320,30 @@ export default function Editor({
     }
   }, [value, editor]);
 
+  // Телефон: своя панель Ж К Н • 1. H / над клавиатурой (Screen-m-editor).
+  const phone = useMediaQuery("(max-width: 1023px)");
+
   // The «…» text menu (Notion-style formatting of the selection).
   const [textMenuOpen, setTextMenuOpen] = useState(false);
+  const [textMenuSection, setTextMenuSection] = useState<"style" | "more">("style");
   const [textMenuPos, setTextMenuPos] = useState<{
     top: number;
     left: number;
   } | null>(null);
 
-  const openTextMenu = () => {
-    const coords = editor.view.coordsAtPos(editor.state.selection.from);
+  // Меню открывается над кнопкой панели (панель закреплена внизу экрана).
+  const openTextMenu = (section: "style" | "more", anchor: DOMRect) => {
     const menuHeight = Math.min(380, Math.round(window.innerHeight * 0.6));
-    const fitsBelow = coords.bottom + 6 + menuHeight <= window.innerHeight;
+    const fitsAbove = anchor.top - 8 - menuHeight >= 8;
     setTextMenuPos({
-      top: fitsBelow
-        ? coords.bottom + 6
-        : Math.max(8, coords.top - menuHeight - 6),
-      left: Math.min(coords.left, window.innerWidth - 250),
+      top: fitsAbove ? anchor.top - 8 - menuHeight : Math.min(anchor.bottom + 8, window.innerHeight - menuHeight - 8),
+      left: Math.max(8, Math.min(anchor.left, window.innerWidth - 250)),
     });
+    setTextMenuSection(section);
     setTextMenuOpen(true);
   };
 
-  // shouldShow must be referentially stable: @tiptap/react menus dispatch an
-  // `updateOptions` transaction whenever the prop changes, and with
-  // shouldRerenderOnTransaction every transaction re-renders the component —
-  // unstable callbacks create a render → dispatch → render loop.
-  const shouldShowBubble = useCallback<
-    NonNullable<BubbleMenuPluginProps["shouldShow"]>
-  >(({ editor: current, state }) => current.isEditable && !state.selection.empty, []);
-
+  // shouldShow must be referentially stable (иначе цикл render → dispatch → render).
   const shouldShowFloating = useCallback<
     NonNullable<FloatingMenuPluginProps["shouldShow"]>
   >(
@@ -396,22 +399,14 @@ export default function Editor({
 
       {/* Кнопка записи на «листе» убрана: на длинном конспекте она уезжала от
           места набора. Диктовка запускается из микрофона в шапке приложения
-          и из bubble-меню выделения (см. BubbleToolbar / TextMenu ниже). */}
-
-      <BubbleToolbar
-        editor={editor}
-        shouldShow={shouldShowBubble}
-        textMenuOpen={textMenuOpen}
-        onOpenTextMenu={openTextMenu}
-        recording={recording}
-        onToggleMic={toggle}
-        onMakeTask={onMakeTask}
-      />
+          и из панели форматирования (см. BubbleToolbar / TextMenu ниже). */}
 
       {textMenuOpen && textMenuPos && (
         <TextMenu
           editor={editor}
           pos={textMenuPos}
+          section={textMenuSection}
+          onMakeTask={onMakeTask}
           onClose={() => setTextMenuOpen(false)}
           canCapture={canCapture}
           recording={recording}
@@ -452,6 +447,21 @@ export default function Editor({
       )}
 
       <EditorContent editor={editor} />
+
+      {/* Закреплена под текстом отдельной строкой (раздел B1 инструкции),
+          не всплывает по выделению — BubbleToolbar теперь обычный блок
+          в потоке документа (sticky снизу через CSS), не Tiptap BubbleMenu. */}
+      {phone ? (
+        <MobileFormatBar editor={editor} onSlash={openSlashMenu} />
+      ) : (
+      <BubbleToolbar
+        editor={editor}
+        textMenuOpen={textMenuOpen}
+        textMenuSection={textMenuSection}
+        onOpenTextMenu={openTextMenu}
+        onQuiz={onQuiz}
+      />
+      )}
 
       {mathReq && (
         <MathEditorOverlay request={mathReq} onClose={() => mathBus.close()} />

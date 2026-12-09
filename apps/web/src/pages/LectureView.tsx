@@ -6,7 +6,6 @@ import {
   useState,
 } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
-import { Trash2, ListChecks } from "lucide-react";
 
 import {
   courseName,
@@ -18,10 +17,8 @@ import {
   stripHtml,
   tagLectureIds,
 } from "../lib/types";
-import { formatDate } from "../lib/format";
 import { writeLastVisited } from "../lib/lastVisited";
 import {
-  deleteLecture,
   resolveFileTokens,
   tokenizePbFileUrls,
   updateLecture,
@@ -29,27 +26,29 @@ import {
 } from "../services/lectureService";
 import { fetchTags } from "../services/tagService";
 import { createTaskFromLecture } from "../services/taskService";
-import { useToast } from "../components/ui";
-import ReadinessBadge from "../components/ReadinessBadge";
+import { Modal, StatusChip, useToast } from "../ui";
+import { lectureListStatus } from "../lib/computeLectureReadiness";
+import { lectureDateLabel, repeatedAgoLabel } from "../lib/lectureMeta";
+import { parsePbDate } from "../lib/format";
 import LinkedTicketsPlaque from "../components/LinkedTicketsPlaque";
 import { useLectureReadiness } from "../hooks/useLectureReadiness";
 import { fetchTicketsForLecture } from "../services/examService";
 import type { ExamTicket } from "../lib/types";
 import { useLectureBySlug } from "../hooks/useLectureBySlug";
-import { useConfirmDialog } from "../hooks/useConfirmDialog";
 import { useAutosave } from "../hooks/useAutosave";
+import { classifySaveError, readDraft, removeDraft, saveDraft } from "../lib/draftQueue";
+import { setSaveStatus } from "../lib/saveStatus";
+import { pb } from "../lib/pocketbase";
+import { syncDrafts } from "../services/draftSync";
+import NotFoundPage from "./NotFoundPage";
 import { useLectureFrame } from "../lib/lectureFrame";
-import { useUndo } from "../lib/undoContext";
 
 import ErrorBanner from "../components/ErrorBanner";
-import ConfirmDialog from "../components/ConfirmDialog";
 import CardSkeleton from "../components/CardSkeleton";
 import Editor from "../components/Editor";
 import SpeechToText from "../components/SpeechToText";
 import TagEditor from "../components/TagEditor";
-import SaveIndicator from "../components/SaveIndicator";
-import ShareToGroupButton from "../components/ShareToGroupButton";
-import ShareAccessButton from "../components/ShareAccessButton";
+import RichHtml from "../components/RichHtml";
 import { renderLatexInto } from "../components/math/renderLatex";
 
 /**
@@ -70,7 +69,7 @@ function LectureView() {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const { lecture, loading, error, refetch } = useLectureBySlug(
+  const { lecture, loading, error } = useLectureBySlug(
     lectureSlugParam ?? ""
   );
   const isCourseContext = !!courseSlug;
@@ -116,14 +115,14 @@ function LectureView() {
 
   const ready = !!lecture && loaded;
 
-  const confirm = useConfirmDialog();
-  const { scheduleDelete } = useUndo();
   const frame = useLectureFrame();
   const {
     setTitle: setCrumbTitle,
     registerFlush,
     tocContainerRef,
     bumpToc,
+    setSaveIndicator,
+    tagsRequest,
   } = frame;
 
   // При смене цели: сбрасываем «загружено», крошку и режим тела.
@@ -138,9 +137,18 @@ function LectureView() {
   useEffect(() => {
     if (!lecture) return;
     let cancelled = false;
-    const t = lectureTitle(lecture);
+    // Остался несохранённый текст (закрыли вкладку без связи или сессия истекла)?
+    // Берём его, если он новее записи на сервере, и сразу пробуем отправить.
+    const draft = readDraft(lecture.id);
+    const useDraft = Boolean(draft && draft.ts > (parsePbDate(String(lecture.updated))?.getTime() ?? NaN));
+    const t = useDraft && draft ? draft.title : lectureTitle(lecture);
     // Токены `[[file:…]]` → абсолютные URL (чтобы картинки видел и TipTap).
-    const c = resolveFileTokens(lectureBody(lecture), lecture);
+    const c = resolveFileTokens(useDraft && draft ? draft.content : lectureBody(lecture), lecture);
+    if (draft) {
+      // Устаревший черновик (на сервере новее) не нужен, свежий — отправляем.
+      if (useDraft) void syncDrafts();
+      else removeDraft(lecture.id);
+    }
     titleRef.current = t;
     contentRef.current = c;
     setTitle(t);
@@ -229,21 +237,37 @@ function LectureView() {
       to: target,
       title: lectureTitle(lecture),
       courseName: course ? courseName(course) : undefined,
+      courseCoverSeed: course?.cover_seed,
       excerpt: lectureExcerpt(lecture, 140),
       savedAt: lecture.updated,
     });
   }, [lecture, isCourseContext, semesterSlug, courseSlug]);
 
   // ---- Автосохранение (title / content / tags) --------------------------
-  const doSave = useCallback(async () => {
+  const doSave = useCallback(async (): Promise<void | "queued"> => {
     if (!lecture) return;
-    await updateLecture(
-      lecture.id,
-      titleRef.current.trim() || "Без названия",
+    const draft = {
+      id: lecture.id,
+      title: titleRef.current.trim() || "Без названия",
       // Абсолютные URL картинок → портативные токены [[file:…]].
-      tokenizePbFileUrls(contentRef.current, lecture),
-      tagsRef.current
-    );
+      content: tokenizePbFileUrls(contentRef.current, lecture),
+      tags: tagsRef.current,
+    };
+    try {
+      await updateLecture(draft.id, draft.title, draft.content, draft.tags);
+      removeDraft(draft.id);
+    } catch (e) {
+      // Не вышло: текст остаётся на устройстве и уйдёт позже (B6, очередь).
+      const kind = classifySaveError(e, pb.authStore.isValid);
+      const kept = saveDraft(draft);
+      if (kind === "session") return kept ? "queued" : void setSaveStatus("failed");
+      if (kind === "offline" && kept) {
+        setSaveStatus("offline");
+        return "queued";
+      }
+      setSaveStatus("failed");
+      throw e;
+    }
   }, [lecture]);
 
   const { saveState, saveText, flush } = useAutosave({
@@ -251,6 +275,45 @@ function LectureView() {
     deps: [title, content, tags],
     enabled: ready,
   });
+
+  // Название растёт по высоте и переносится по словам (раньше однострочное поле обрезало длинные названия).
+  const titleRef2 = useRef<HTMLTextAreaElement | null>(null);
+  useLayoutEffect(() => {
+    const el = titleRef2.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [title, ready]);
+  useEffect(() => {
+    const el = titleRef2.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let w = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth === w) return;
+      w = el.clientWidth;
+      el.style.height = "auto";
+      el.style.height = `${el.scrollHeight}px`;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ready]);
+
+  // Верхняя полоса (в каркасе) показывает «● Сохранено».
+  useEffect(() => {
+    if (!ready) return;
+    setSaveIndicator({ state: saveState, text: saveText });
+  }, [ready, saveState, saveText, setSaveIndicator]);
+  useEffect(() => () => setSaveIndicator(null), [setSaveIndicator]);
+
+  // «···» → «Теги»: окно с тегами (в самой лекции тегов нет, как в макете).
+  const [tagsOpen, setTagsOpen] = useState(false);
+  const seenTagsRequest = useRef(tagsRequest);
+  useEffect(() => {
+    if (tagsRequest !== seenTagsRequest.current) {
+      seenTagsRequest.current = tagsRequest;
+      setTagsOpen(true);
+    }
+  }, [tagsRequest]);
 
   // Навигация по сайдбару в лейауте сначала сбрасывает несохранённое.
   useEffect(() => {
@@ -296,22 +359,6 @@ function LectureView() {
     if (el.closest("a, input")) return;
     setClickCoords({ left: e.clientX, top: e.clientY });
     setMode("live");
-  };
-
-  const handleDelete = () => {
-    if (!lecture) return;
-    const id = lecture.id;
-    const name = lectureTitle(lecture);
-    confirm.ask("Удалить запись?", `Запись «${name}» будет удалена.`, () => {
-      scheduleDelete(`lecture:${id}`, `Запись «${name}» удалена`, () =>
-        deleteLecture(id)
-      );
-      navigate(
-        isCourseContext
-          ? `/s/${semesterSlug}/${courseSlug}`
-          : `/s/${semesterSlug}`
-      );
-    });
   };
 
   const unassigned = lecture ? !lectureCourseId(lecture) : false;
@@ -369,69 +416,81 @@ function LectureView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [highlightQuote, mode, content]);
 
+  // Строка над названием и под ним (Screen-editor): «ПРЕДМЕТ · ЛЕКЦИЯ N», статус и даты.
+  const course = lecture?.expand?.field;
+  const eyebrow = [
+    unassigned ? "Черновики" : course ? courseName(course) : "",
+    lecture?.number ? `Лекция ${lecture.number}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const status = readiness && readiness.percent !== null ? lectureListStatus(readiness) : null;
+  const lectureDay = lecture ? parsePbDate(lecture.lecture_date || lecture.created) : null;
+  const metaText = [
+    lectureDay ? lectureDateLabel(lectureDay) : "",
+    readiness?.lastActivityAt ? repeatedAgoLabel(readiness.lastActivityAt) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  // Лекцию удалили или доступа нет: сервер отвечает «не найдено» (экран 404, B6).
+  const notFound =
+    !lecture && !loading && (!error || /not found|wasn't found|не найден|404/i.test(error));
+
   return (
     <>
       <main className="workspace-main" key={lectureSlugParam || "view"}>
-        {error && !lecture && (
+        {notFound && <NotFoundPage embedded />}
+        {error && !lecture && !notFound && (
           <ErrorBanner message={error || "Запись не найдена."} />
         )}
-        {!lecture && !loading && !error && (
+        {!lecture && !loading && !error && !notFound && (
           <div className="empty">Запись не найдена.</div>
         )}
         {!lecture && loading && <CardSkeleton />}
 
         {ready && (
-          <article className="lecture-card">
-            <header className="lecture-card-head">
-              <p className="lecture-card-meta">
-                {formatDate(lecture.created)}
-                {unassigned && " · Не привязана к курсу"}
+          <article className="c-lecture">
+            <header className="c-lecture-head">
+              <p className="c-lecture-eyebrow">
+                {eyebrow}
+                {lectureDay && <span className="c-lecture-eyebrow-date"> · {lectureDateLabel(lectureDay)}</span>}
               </p>
-              <input
+              <textarea
+                ref={titleRef2}
+                rows={1}
                 className="lecture-title-input"
                 value={title}
                 placeholder="Название записи"
+                aria-label="Название лекции"
                 onChange={(e) => updateTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  // Название в одну «строку» по смыслу: Enter не ставит перенос, а уходит в текст.
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    (e.target as HTMLTextAreaElement).blur();
+                    document.querySelector<HTMLElement>(".tiptap-editor")?.focus();
+                  }
+                }}
               />
-              <TagEditor selectedIds={tags} onChange={updateTags} />
-              <div className="lecture-card-actions">
-                <SaveIndicator state={saveState} text={saveText} />
-                <ReadinessBadge percent={readiness?.percent ?? null} />
-                <button
-                  className="icon-btn"
-                  type="button"
-                  onClick={() => navigate(`/quiz/${lecture.id}`)}
-                  title="Начать квиз по лекции"
-                  aria-label="Начать квиз по лекции"
-                >
-                  <ListChecks size={15} />
-                </button>
-                <ShareAccessButton lecture={lecture} />
-                <ShareToGroupButton lecture={lecture} onChanged={refetch} />
-                <button
-                  className="icon-btn danger"
-                  type="button"
-                  onClick={handleDelete}
-                  title="Удалить"
-                  aria-label="Удалить"
-                >
-                  <Trash2 size={15} />
-                </button>
-              </div>
+              <p className="c-lecture-meta">
+                {status && <StatusChip tone={status.tone}>{status.label}</StatusChip>}
+                <span>{metaText}</span>
+              </p>
             </header>
 
             <LinkedTicketsPlaque tickets={linkedTickets} />
 
-            <div ref={contentWrapRef} className="lecture-card-body">
+            <div ref={contentWrapRef} className="c-lecture-body">
               {mode === "static" ? (
-                <div
+                <RichHtml
                   ref={staticBodyRef}
                   className={`lecture-view-content editable-surface ${
                     isHtmlContent ? "is-html" : "is-plain"
                   }`}
                   title="Нажмите, чтобы редактировать"
                   onPointerDown={enterLiveAt}
-                  dangerouslySetInnerHTML={{ __html: content || "" }}
+                  html={content || ""}
                 />
               ) : (
                 <>
@@ -446,6 +505,7 @@ function LectureView() {
                     onUploadImages={handleUploadImages}
                     selectionCoords={clickCoords}
                     onMakeTask={handleMakeTask}
+                    onQuiz={() => navigate(`/quiz/${lecture.id}`)}
                   />
                   {/* Речь + аудиозапись: регистрирует запись в SpeechProvider. */}
                   <SpeechToText lecture={lecture} onUpload={handleUploadImages} />
@@ -456,13 +516,9 @@ function LectureView() {
         )}
       </main>
 
-      <ConfirmDialog
-        open={confirm.open}
-        title={confirm.title}
-        message={confirm.message}
-        onConfirm={confirm.confirm}
-        onCancel={confirm.cancel}
-      />
+      <Modal open={tagsOpen} onClose={() => setTagsOpen(false)} title="Теги">
+        <TagEditor selectedIds={tags} onChange={updateTags} />
+      </Modal>
     </>
   );
 }

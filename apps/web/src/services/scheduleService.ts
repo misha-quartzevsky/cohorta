@@ -6,10 +6,11 @@
  * «Начать конспект» (идемпотентное создание лекции для пары).
  */
 
-import { pb } from "../lib/pocketbase";
+import { pb, currentUserId } from "../lib/pocketbase";
 import type {
   ScheduleSettings,
   ScheduleSlot,
+  ScheduleSlotLecture,
   Lecture,
   PairTime,
 } from "../lib/types";
@@ -18,10 +19,6 @@ import { slugify } from "../lib/slugify";
 import { uniqueSlugForCollection } from "./genericService";
 import { mondayOf, toDateStr, pbDateOnly } from "../lib/localDate";
 import { findLectureForOccurrence } from "../lib/weekParity";
-
-function currentUserId(): string {
-  return String(pb.authStore.record?.id ?? "");
-}
 
 /** См. taskService.normalizeTask: PocketBase отдаёт `date` полным ISO. */
 function normalizeSettings(s: ScheduleSettings): ScheduleSettings {
@@ -39,7 +36,7 @@ function normalizeLecture(l: Lecture): Lecture {
 }
 
 /** Значения по умолчанию для времени пар (spec 2.1). */
-export const DEFAULT_PAIR_TIMES: PairTime[] = [
+const DEFAULT_PAIR_TIMES: PairTime[] = [
   { n: 1, start: "09:00", end: "10:30" },
   { n: 2, start: "10:40", end: "12:10" },
   { n: 3, start: "12:40", end: "14:10" },
@@ -48,7 +45,7 @@ export const DEFAULT_PAIR_TIMES: PairTime[] = [
 ];
 
 /** Настройки расписания пользователя или null, если ещё не созданы. */
-export async function fetchSettings(): Promise<ScheduleSettings | null> {
+async function fetchSettings(): Promise<ScheduleSettings | null> {
   try {
     const s = await pb
       .collection("schedule_settings")
@@ -62,7 +59,7 @@ export async function fetchSettings(): Promise<ScheduleSettings | null> {
 }
 
 /** Создать настройки со значениями по умолчанию (spec 2.1). */
-export async function createDefaultSettings(): Promise<ScheduleSettings> {
+async function createDefaultSettings(): Promise<ScheduleSettings> {
   const anchor = toDateStr(mondayOf(new Date()));
   const created = await pb.collection("schedule_settings").create<ScheduleSettings>({
     [FIELDS.scheduleOwner]: currentUserId(),
@@ -195,12 +192,43 @@ export async function startNoteForSlot(
   return normalizeLecture(created);
 }
 
+/**
+ * «Новая лекция» со страницы предмета: «Лекция N» (N = max number + 1) с
+ * сегодняшней датой, без привязки к паре.
+ */
+export async function createLectureInSubject(
+  subjectId: string,
+  lecturesOfSubject: Lecture[],
+  dateStr: string
+): Promise<Lecture> {
+  const maxNumber = lecturesOfSubject.reduce(
+    (max, l) => (typeof l.number === "number" && l.number > max ? l.number : max),
+    0
+  );
+  const number = maxNumber + 1;
+  const title = `Лекция ${number}`;
+  const created = await pb.collection("lectures").create<Lecture>({
+    [FIELDS.lectureTitle]: title,
+    [FIELDS.lectureContent]: "",
+    [FIELDS.lectureCourse]: subjectId,
+    [FIELDS.lectureOwner]: currentUserId(),
+    [FIELDS.lectureDate]: dateStr,
+    [FIELDS.lectureNumber]: number,
+    [FIELDS.lectureSlug]: await uniqueSlugForCollection(
+      "lectures",
+      FIELDS.lectureSlug,
+      slugify(title) || "lecture"
+    ),
+  });
+  return normalizeLecture(created);
+}
+
 /** Лекции предмета (для привязки к парам). */
 export async function fetchLecturesOfSubject(
   subjectId: string
 ): Promise<Lecture[]> {
   const items = await pb.collection("lectures").getFullList<Lecture>({
-    filter: `${FIELDS.lectureCourse}="${subjectId}"`,
+    filter: pb.filter(`${FIELDS.lectureCourse}={:s}`, { s: subjectId }),
     sort: "-created",
   });
   return items.map(normalizeLecture);
@@ -213,4 +241,40 @@ export async function fetchScheduledLectures(): Promise<Lecture[]> {
     sort: "-lecture_date",
   });
   return items.map(normalizeLecture);
+}
+
+/**
+ * Лекции, прикреплённые к парам постфактум («Добавить конспект»,
+ * schedule_slot_lectures) — отдельно от lectures.slot/lecture_date
+ * (это «родная» пара лекции, создаётся через «Начать конспект»).
+ * Одна лекция может быть в нескольких строках (разные слот+дата).
+ */
+export async function fetchSlotLectureLinks(): Promise<ScheduleSlotLecture[]> {
+  const items = await pb.collection("schedule_slot_lectures").getFullList<ScheduleSlotLecture>({
+    expand: FIELDS.slotLectureLecture,
+    sort: "-created",
+  });
+  return items.map((l) => ({ ...l, date: pbDateOnly(l.date) }));
+}
+
+/** Прикрепить существующую лекцию к паре на конкретную дату. */
+export async function createSlotLectureLink(
+  slotId: string,
+  lectureId: string,
+  dateStr: string
+): Promise<ScheduleSlotLecture> {
+  const created = await pb.collection("schedule_slot_lectures").create<ScheduleSlotLecture>(
+    {
+      [FIELDS.slotLectureOwner]: currentUserId(),
+      [FIELDS.slotLectureSlot]: slotId,
+      [FIELDS.slotLectureLecture]: lectureId,
+      [FIELDS.slotLectureDate]: dateStr,
+    },
+    { expand: FIELDS.slotLectureLecture }
+  );
+  return { ...created, date: pbDateOnly(created.date) };
+}
+
+export async function deleteSlotLectureLink(id: string): Promise<void> {
+  await pb.collection("schedule_slot_lectures").delete(id);
 }

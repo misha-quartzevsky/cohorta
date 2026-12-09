@@ -15,49 +15,74 @@
  *   /note/:lectureSlug(+/edit)                 → unassigned notes (no semester)
  */
 
+import React from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 
 import Dashboard from "./pages/Dashboard";
 import CoursesPage from "./pages/CoursesPage";
-import LecturesPage from "./pages/LecturesPage";
+import LecturesAllPage from "./pages/LecturesAllPage";
+import SubjectLecturesPage from "./pages/SubjectLecturesPage";
+import DraftsPage from "./pages/DraftsPage";
 import LectureView from "./pages/LectureView";
 import NotesPage from "./pages/NotesPage";
-import NoteCreate from "./pages/NoteCreate";
-import CardLibraryPage from "./pages/CardLibraryPage";
-import CardStudyPage from "./pages/CardStudyPage";
+import NewDraftRedirect from "./pages/NewDraftRedirect";
 import DeckEditorPage from "./pages/DeckEditorPage";
 import ExamsPage from "./pages/ExamsPage";
-import GroupPage from "./pages/GroupPage";
 import ExamHubPage from "./pages/ExamHubPage";
 import ExamImportPage from "./pages/ExamImportPage";
-import TicketView from "./pages/TicketView";
-import TicketEdit from "./pages/TicketEdit";
+import TicketPage from "./pages/TicketPage";
 import CheatsheetPage from "./pages/CheatsheetPage";
 import ProtectedRoute from "./components/ProtectedRoute";
+import MorePage from "./pages/MorePage";
+import CardsPage from "./pages/CardsPage";
+import DeckPage from "./pages/DeckPage";
+import CardReviewPage from "./pages/CardReviewPage";
+import ProfilePage from "./pages/ProfilePage";
+import NotFoundPage from "./pages/NotFoundPage";
+import SettingsPage from "./pages/SettingsPage";
+import SettingsPeriodsPage from "./pages/SettingsPeriodsPage";
+import TrashPage from "./pages/TrashPage";
 import LoadingState from "./components/LoadingState";
 import ErrorBanner from "./components/ErrorBanner";
 import Header from "./components/Header";
 import { useAuth } from "./hooks/useAuth";
-import Login from "./pages/Login";
-import PrivacyPage from "./pages/PrivacyPage";
-import OnboardingWizard from "./features/onboarding/OnboardingWizard";
+import { createPeriod } from "./services/semesterService";
+import LoginPage from "./pages/auth/LoginPage";
+import PolicyPage from "./pages/auth/PolicyPage";
+import { ResetEntryPage, ResetNewPasswordPage } from "./pages/auth/ResetPages";
+import { JoinRoute } from "./pages/auth/JoinGroupPage";
+import {
+  GroupHomeRoute,
+  GroupAccessRoute,
+  GroupSettingsRoute,
+  GroupMemberRoute,
+  GroupMemberSubjectRoute,
+  GroupJoinRoute,
+  GroupLectureRoute,
+  GroupExamsRoute,
+  GroupExamRoute,
+  GroupExamImportRoute,
+  GroupTicketRoute,
+  GroupCreatePage,
+} from "./pages/group/GroupRoutes";
+import Onboarding from "./features/onboarding/Onboarding";
 import LectureLayout from "./components/LectureLayout";
 import AppLayout from "./components/AppLayout";
 import { SemesterProvider } from "./lib/SemesterProvider";
 import { SpeechProvider } from "./lib/SpeechProvider";
 import { ModeProvider } from "./lib/ModeProvider";
 import { UndoProvider } from "./lib/undoContext";
-import { ToastProvider } from "./components/ui";
+import { ToastProvider } from "./ui";
 import SchedulePage from "./pages/SchedulePage";
 import TasksPage from "./pages/TasksPage";
+import SubjectPairsPage from "./pages/SubjectPairsPage";
 import QuizPage from "./pages/QuizPage";
-import DesignPage from "./pages/DesignPage";
 import {
   useSemester,
   LAST_SEMESTER_KEY,
 } from "./lib/semesterContext";
 import { semesterSlug } from "./lib/types";
-import "./App.css";
+import { LAND_IN_GROUP_KEY } from "./pages/auth/JoinGroupPage";
 
 /**
  * Redirects "/" to the last visited semester
@@ -77,23 +102,67 @@ function HomeRedirect() {
     }
     // Онбординг пройден, но периодов нет: сбой загрузки или все удалены.
     // НЕ уводим в /onboarding (его гейт вернёт сюда → бесконечный цикл) —
-    // показываем состояние с повтором.
+    // показываем форму создания первого периода.
+    const [name, setName] = React.useState("");
+    const [creating, setCreating] = React.useState(false);
+    const [createError, setCreateError] = React.useState("");
+
+    const order = semesters.length + 1;
+
+    const handleCreate = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!name.trim()) return;
+      setCreating(true);
+      setCreateError("");
+
+      try {
+        const created = await createPeriod({
+          label: name.trim(),
+          order,
+          type: "semester",
+        });
+        await refetch();
+        navigate(`/s/${semesterSlug(created)}`, { replace: true });
+      } catch (err) {
+        setCreateError(err instanceof Error ? err.message : "Не удалось создать период.");
+        setCreating(false);
+      }
+    };
+
     return (
       <>
         <Header crumbs={[{ label: "Рабочий стол" }]} />
         <div className="page">
-          {error ? (
+          {createError && <ErrorBanner message={createError} />}
+          {error && !createError && (
             <ErrorBanner message="Не удалось загрузить учебные периоды. Проверьте соединение." />
-          ) : (
-            <div className="empty">У вас пока нет учебных периодов.</div>
           )}
+          <form className="empty" onSubmit={handleCreate} style={{ display: "flex", flexDirection: "column", gap: "0.75rem", maxWidth: "420px" }}>
+            <label style={{ fontSize: "1rem", color: "var(--c-muted)" }}>Название первого периода</label>
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Например, 1 семестр"
+              className="field"
+              disabled={creating}
+              autoFocus
+            />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={creating || !name.trim()}
+            >
+              {creating ? "Создаётся…" : "Создать период"}
+            </button>
+          </form>
           <button
             type="button"
-            className="btn btn-primary"
-            style={{ marginTop: "1rem" }}
+            className="btn btn-outline"
+            style={{ marginTop: "1rem", alignSelf: "flex-start" }}
             onClick={() => void refetch()}
           >
-            Обновить
+            Попробовать ещё раз
           </button>
         </div>
       </>
@@ -104,6 +173,16 @@ function HomeRedirect() {
   const target = semesters.some((s) => semesterSlug(s) === last)
     ? (last as string)
     : semesterSlug(semesters[0]);
+  // Вступил в группу по ссылке до онбординга: после него показываем группу,
+  // чтобы человек понял, где он (решение 19.10, «Группа»).
+  try {
+    if (localStorage.getItem(LAND_IN_GROUP_KEY) === "1") {
+      localStorage.removeItem(LAND_IN_GROUP_KEY);
+      return <Navigate to={`/s/${target}/group`} replace />;
+    }
+  } catch {
+    /* хранилище недоступно */
+  }
   return <Navigate to={`/s/${target}`} replace />;
 }
 
@@ -116,26 +195,62 @@ function App() {
         <SemesterProvider>
         <ToastProvider>
         <Routes>
-          <Route path="/login" element={<Login />} />
-          <Route path="/privacy" element={<PrivacyPage />} />
+          <Route path="/login" element={<LoginPage mode="login" />} />
+          <Route path="/privacy" element={<PolicyPage />} />
+          {/* Вход, регистрация, восстановление пароля и ссылка-приглашение (B6). */}
+          <Route path="/register" element={<LoginPage mode="register" />} />
+          <Route path="/reset" element={<ResetEntryPage />} />
+          <Route path="/reset/confirm/:token" element={<ResetNewPasswordPage />} />
+          <Route path="/join" element={<JoinRoute />} />
+          <Route path="/join/:code" element={<JoinRoute />} />
           <Route element={<ProtectedRoute />}>
             {/* Мастер онбординга — фуллскрин, без сайдбара, вне AppLayout. */}
-            <Route path="/onboarding" element={<OnboardingWizard />} />
+            <Route path="/onboarding" element={<Onboarding />} />
             {/* Квиз — фуллскрин, без сайдбара и нижней панели (spec 6.3). */}
             <Route path="/quiz/:lectureId" element={<QuizPage />} />
             <Route element={<AppLayout />}>
               <Route path="/" element={<HomeRedirect />} />
               <Route path="/s/:semesterSlug" element={<Dashboard />} />
               <Route path="/s/:semesterSlug/courses" element={<CoursesPage />} />
+              {/* «Все лекции» (B2, pages/LecturesAllPage.tsx) — свой адрес,
+                  чтобы не подсвечиваться одновременно с «Предметы». */}
+              <Route path="/s/:semesterSlug/lectures" element={<LecturesAllPage />} />
               {/* Сводка по всем экзаменам семестра — статический сегмент
                   "exams" (RESERVED_SLUGS), встаёт до :courseSlug ниже. */}
               <Route path="/s/:semesterSlug/exams" element={<ExamsPage />} />
               {/* Экран «Моя группа» — статический сегмент "group"
                   (RESERVED_SLUGS), тоже до :courseSlug. */}
-              <Route path="/s/:semesterSlug/group" element={<GroupPage />} />
-              <Route path="/s/:semesterSlug/:courseSlug" element={<LecturesPage />} />
+              <Route path="/s/:semesterSlug/group" element={<GroupHomeRoute />} />
+              <Route path="/s/:semesterSlug/group/join" element={<GroupJoinRoute />} />
+              <Route path="/s/:semesterSlug/group/new" element={<GroupCreatePage />} />
+              <Route path="/s/:semesterSlug/group/lecture/:lectureId" element={<GroupLectureRoute />} />
+              <Route path="/s/:semesterSlug/group/access" element={<GroupAccessRoute />} />
+              <Route path="/s/:semesterSlug/group/settings" element={<GroupSettingsRoute />} />
+              <Route path="/s/:semesterSlug/group/exams" element={<GroupExamsRoute />} />
+              <Route path="/s/:semesterSlug/group/exams/:examId" element={<GroupExamRoute />} />
+              <Route path="/s/:semesterSlug/group/exams/:examId/import" element={<GroupExamImportRoute />} />
+              <Route path="/s/:semesterSlug/group/exams/:examId/ticket/:number" element={<GroupTicketRoute />} />
+              <Route path="/s/:semesterSlug/group/people/:userId" element={<GroupMemberRoute />} />
+              <Route path="/s/:semesterSlug/group/people/:userId/:courseKey" element={<GroupMemberSubjectRoute />} />
+              {/* «Черновики» — предмет по умолчанию для лекций без предмета (B2). */}
+              <Route path="/s/:semesterSlug/drafts" element={<DraftsPage />} />
+              <Route path="/s/:semesterSlug/:courseSlug" element={<SubjectLecturesPage />} />
+              {/* «Пары предмета» (B3, pages/SubjectPairsPage.tsx) — новый
+                  экран, статический сегмент "pairs" (RESERVED_SLUGS), до
+                  :lectureSlug ниже. Вход — из меню пары на /schedule
+                  («Пары предмета»), подробности в docs/decisions.md. */}
+              <Route
+                path="/s/:semesterSlug/:courseSlug/pairs"
+                element={<SubjectPairsPage />}
+              />
+              <Route path="/more" element={<MorePage />} />
+              <Route path="/profile" element={<ProfilePage />} />
+              {/* Настройки, периоды учёбы и корзина (B6). */}
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="/settings/periods" element={<SettingsPeriodsPage />} />
+              <Route path="/trash" element={<TrashPage />} />
               <Route path="/notes" element={<NotesPage />} />
-              <Route path="/note/new" element={<NoteCreate />} />
+              <Route path="/note/new" element={<NewDraftRedirect />} />
               {/* Lecture view + edit are ONE surface (Notion-style inline
                   editing): LectureView shows the record and mounts the editor
                   in place on first click. `/…/edit` stays as an alias that
@@ -179,26 +294,25 @@ function App() {
               />
               <Route
                 path="/s/:semesterSlug/:courseSlug/exam/:number"
-                element={<TicketView />}
+                element={<TicketPage />}
               />
               <Route
                 path="/s/:semesterSlug/:courseSlug/exam/:number/edit"
-                element={<TicketEdit />}
+                element={<TicketPage />}
               />
               {/* Flashcards: cards module (not semester-scoped) */}
-              <Route path="/decks" element={<CardLibraryPage />} />
+              <Route path="/decks" element={<CardsPage />} />
               <Route path="/decks/new" element={<DeckEditorPage />} />
-              <Route path="/decks/:slug" element={<CardStudyPage />} />
+              <Route path="/cards/review" element={<CardReviewPage />} />
+              <Route path="/decks/:slug" element={<DeckPage />} />
+              <Route path="/decks/:slug/review" element={<CardReviewPage />} />
               <Route path="/decks/:slug/edit" element={<DeckEditorPage />} />
               {/* Расписание и задачи — глобальные, вне семестра. */}
               <Route path="/schedule" element={<SchedulePage />} />
               <Route path="/tasks" element={<TasksPage />} />
-              {import.meta.env.DEV && (
-                <Route path="/_design" element={<DesignPage />} />
-              )}
             </Route>
           </Route>
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route path="*" element={<NotFoundPage />} />
         </Routes>
         </ToastProvider>
         </SemesterProvider>

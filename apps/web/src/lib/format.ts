@@ -12,6 +12,17 @@ export function userName(user: User): string {
   return name || user.email || "Пользователь";
 }
 
+/** «АК» из «Анастасия К.» — первые буквы первых двух слов имени. */
+export function nameInitials(name: string): string {
+  return name
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p.charAt(0).toUpperCase())
+    .join("");
+}
+
 /**
  * Имя участника для ростера группы / списка участников экзамена:
  * `name` → часть email до «@» → «Участник». Отличается от userName() тем,
@@ -23,6 +34,28 @@ export function memberDisplayName(user: Pick<User, "name" | "email">): string {
   const email = user.email ? String(user.email).trim() : "";
   const local = email.split("@")[0];
   return local || "Участник";
+}
+
+/** Месяцы в родительном падеже: «12 января». */
+export const MONTHS_GENITIVE = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+
+/** Короткие названия месяцев: «12 янв». */
+export const MONTHS_SHORT = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+
+/** «12 января» (long) или «12 янв» (short) по локальному времени. */
+export function formatDayMonth(d: Date, style: "long" | "short" = "long"): string {
+  return `${d.getDate()} ${(style === "long" ? MONTHS_GENITIVE : MONTHS_SHORT)[d.getMonth()]}`;
+}
+
+/**
+ * День и месяц из строки даты через Intl: «26 октября» (long) или «26 окт» (short, без точки).
+ * Пусто, если даты нет или она не разбирается. Для списков лекций (строка читается как есть).
+ */
+export function formatLocaleDayMonth(dateStr: string | undefined, month: "long" | "short"): string {
+  if (!dateStr) return "";
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleDateString("ru-RU", { day: "numeric", month }).replace(".", "");
 }
 
 /** Русские формы множественного числа: [1, 2, 5] → ["материал","материала","материалов"]. */
@@ -43,7 +76,9 @@ export function pluralRu(n: number, forms: [string, string, string]): string {
 export function parsePbDate(value: string | null | undefined): Date | null {
   if (!value) return null;
   const iso = String(value).trim().replace(" ", "T");
-  const withZone = /[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`;
+  const hasZone = /[zZ]|[+-]\d\d:?\d\d$/.test(iso);
+  // Дата без времени («2026-10-26») — полночь UTC, как у `new Date("2026-10-26")`.
+  const withZone = hasZone ? iso : /^\d{4}-\d{2}-\d{2}$/.test(iso) ? `${iso}T00:00:00Z` : `${iso}Z`;
   const date = new Date(withZone);
   return Number.isNaN(date.getTime()) ? null : date;
 }
@@ -70,7 +105,16 @@ export function timeAgo(iso: string): string {
  * Единая точка для блоков `catch (e)`: Error → message, всё остальное → String().
  */
 export function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
+  const base = e instanceof Error ? e.message : String(e);
+  // Ошибка PocketBase «Failed to create record» без причины бесполезна: добавляем поля с замечаниями.
+  const data = (e as { response?: { data?: Record<string, { message?: string }> } } | null)?.response?.data;
+  const details =
+    data && typeof data === "object"
+      ? Object.entries(data)
+          .map(([k, v]) => `${k}: ${v?.message ?? ""}`.trim())
+          .join("; ")
+      : "";
+  return details ? `${base} (${details})` : base;
 }
 
 /**

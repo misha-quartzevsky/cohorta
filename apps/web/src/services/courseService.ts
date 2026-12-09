@@ -8,17 +8,14 @@
  * delete, and fetch latest lecture titles.
  */
 
-import { pb } from "../lib/pocketbase";
+import { nextCoverSeed } from "../lib/coverSeed";
+import { pb, currentUserId } from "../lib/pocketbase";
+import { moveToTrash } from "./trashService";
 import type { Course, Lecture } from "../lib/types";
 import { FIELDS } from "../lib/types";
 import { randomCourseColor } from "../lib/colors";
 import { slugify } from "../lib/slugify";
 import { uniqueSlugForCollection } from "./genericService";
-
-/** Id текущего пользователя ("" — не залогинен). */
-function currentUserId(): string {
-  return String(pb.authStore.record?.id ?? "");
-}
 
 /**
  * Fetch every course, newest-first.
@@ -61,6 +58,11 @@ export async function createCourse(
   if (semesterId) {
     payload[FIELDS.courseSemester] = semesterId;
   }
+  // Обложка создаётся сама и больше не меняется (subject-cover-generator.md).
+  const owned = await pb
+    .collection("courses")
+    .getList(1, 1, { filter: pb.filter(`${FIELDS.courseOwner} = {:o}`, { o: currentUserId() }), fields: "id" });
+  payload[FIELDS.courseCoverSeed] = nextCoverSeed(owned.totalItems);
   return pb.collection("courses").create<Course>(payload);
 }
 
@@ -109,14 +111,13 @@ export async function updateCourse(
 }
 
 /**
- * Delete a course by ID.  Note: PocketBase cascade-delete
- * is not configured by default — the caller should ensure
- * lectures are deleted or reassigned first.
+ * Положить предмет в корзину вместе с его лекциями (B6). Восстановление
+ * возвращает предмет и те лекции, что ушли с ним (services/trashService.ts).
  *
  * @param id — PocketBase record ID
  */
 export async function deleteCourse(id: string): Promise<void> {
-  await pb.collection("courses").delete(id);
+  await moveToTrash("course", id);
 }
 
 /**
@@ -134,7 +135,7 @@ export async function fetchLatestLectureTitles(
   for (const c of courses) {
     try {
       const last = await pb.collection("lectures").getList<Lecture>(1, 1, {
-        filter: `${FIELDS.lectureCourse}="${c.id}"`,
+        filter: pb.filter(`${FIELDS.lectureCourse}={:c}`, { c: c.id }),
         sort: "-created",
       });
       if (last.items[0]) {

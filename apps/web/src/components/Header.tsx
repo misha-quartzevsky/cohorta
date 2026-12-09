@@ -46,6 +46,12 @@ function Header({ crumbs = [], crumbsLoading = false }: Props) {
     useSpeech();
   const canCapture = supported || audioOnly;
 
+  // Каркас (AppShell.tsx) уже даёт бургер, поиск и место под хлебные
+  // крошки — эта панель поверх него только задваивает высоту шапки пустым
+  // местом, поэтому она не рендерится. Тело ниже сохранено: в нём микрофон
+  // диктовки (см. бэклог: голосовой ввод, решение владельца не принято).
+  return null;
+
   return (
     <header className="app-header">
       <div className="app-header-inner">

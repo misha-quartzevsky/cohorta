@@ -92,6 +92,8 @@ export const RESERVED_SLUGS: ReadonlySet<string> = new Set([
   "exams",
   "cheatsheet",
   "import",
+  "pairs",
+  "drafts",
   "courses",
   "decks",
   "notes",

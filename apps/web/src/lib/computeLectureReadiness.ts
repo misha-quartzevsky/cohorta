@@ -3,6 +3,8 @@
  * квизам и повторениям этой лекции. Билеты в расчёт не входят.
  */
 
+import { MS_PER_DAY } from "./localDate";
+
 export interface ReadinessQuestion {
   id: string;
   /** relation → quizzes, нужно для определения «последнего квиза». */
@@ -18,6 +20,8 @@ export interface ReadinessAnswer {
   questionId: string;
   correct: boolean;
   answeredAt: Date;
+  /** uuid прохождения; нужен продолжению квиза, формуле безразличен. */
+  attempt?: string;
 }
 
 export type TopicStatus = "danger" | "neutral" | "success";
@@ -53,13 +57,17 @@ export function lectureStatus(percent: number | null): LectureStatus {
   return "done";
 }
 
-function normalizeTopic(topic: string): string {
+/** Тема «слабая» при доле верных ниже порога; в списке слабых тем не больше MAX_WEAK_TOPICS (панель, итог квиза). */
+export const WEAK_TOPIC_ACCURACY = 0.6;
+export const MAX_WEAK_TOPICS = 3;
+
+export function normalizeTopic(topic: string): string {
   return topic.toLowerCase().trim();
 }
 
 function fullDaysBetween(from: Date, to: Date): number {
   const ms = to.getTime() - from.getTime();
-  return Math.max(0, Math.floor(ms / 86400000));
+  return Math.max(0, Math.floor(ms / MS_PER_DAY));
 }
 
 /** score вопроса: последние два ответа, 0.6·последний + 0.4·предпоследний. */
@@ -177,9 +185,37 @@ export function computeLectureReadiness(
   );
 
   const weakTopics = [...topics]
-    .filter((t) => t.accuracy < 0.6)
+    .filter((t) => t.accuracy < WEAK_TOPIC_ACCURACY)
     .sort((a, b) => a.accuracy - b.accuracy)
-    .slice(0, 3);
+    .slice(0, MAX_WEAK_TOPICS);
 
   return { percent, topics, lastActivityAt, weakTopics };
+}
+
+export type LectureListStatusKey = "not_started" | "weak" | "review" | "learned";
+
+export interface LectureListStatus {
+  key: LectureListStatusKey;
+  label: string;
+  tone: "neutral" | "danger" | "warn" | "ok";
+}
+
+const LECTURE_LIST_STATUS: Record<LectureListStatusKey, LectureListStatus> = {
+  not_started: { key: "not_started", label: "Не начато", tone: "neutral" },
+  weak: { key: "weak", label: "Слабо", tone: "danger" },
+  review: { key: "review", label: "Повторить", tone: "warn" },
+  learned: { key: "learned", label: "Выучено", tone: "ok" },
+};
+
+/**
+ * Статус лекции для списка «Все лекции» (Screen-lectures.dc.html): четыре
+ * бейджа, не из спеки §6.4 (там только 2 порога на percent) — «Слабо»
+ * первым, если у лекции есть слабая тема (как в панели понимания),
+ * иначе по percent. Решение владелицы, 2026-10-19.
+ */
+export function lectureListStatus(readiness: ReadinessResult): LectureListStatus {
+  if (readiness.percent === null) return LECTURE_LIST_STATUS.not_started;
+  if (readiness.weakTopics.length > 0) return LECTURE_LIST_STATUS.weak;
+  if (readiness.percent < READINESS_THRESHOLDS.done) return LECTURE_LIST_STATUS.review;
+  return LECTURE_LIST_STATUS.learned;
 }

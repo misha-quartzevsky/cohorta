@@ -5,49 +5,25 @@
  *
  * Все обращения к коллекциям `groups` и `group_members`.
  *
- * Owner-scoped: создать группу может любой авторизованный
- * пользователь, `owner` проставляется на клиенте. Правила
- * чтения `groups` намеренно широкие — экран «Группа» обязан
- * находить УЖЕ существующие группы по названию (fuzzy-поиск
- * против фрагментации потока).
+ * Группы и членство создаются и меняются только серверными маршрутами
+ * (`pb_hooks/groups_manage.pb.js`, волна C): правила коллекций закрывают
+ * прямое создание и удаление.
+ *
+ * `groups.listRule`/`viewRule` ограничены участникам и владельцу
+ * (A0.5, 2026-10-18) — найти ЧУЖУЮ группу по названию или коду
+ * напрямую через API больше нельзя. Поиск похожих групп (защита
+ * от фрагментации потока), вступление по коду и ростер идут через
+ * серверные маршруты `pb_hooks/groups_join.pb.js`, которые
+ * отдают только name/id/slug и не раскрывают invite_code или
+ * профиль участника целиком.
  *
  * Этап A: создание, вступление по коду, ростер. Без превью
  * конспектов и точечного шеринга (это этап B+).
  */
 
-import { pb } from "../lib/pocketbase";
-import type { Group, GroupMember, LecturePreview } from "../lib/types";
+import { pb, currentUserId } from "../lib/pocketbase";
+import type { Group, GroupMember, User } from "../lib/types";
 import { FIELDS } from "../lib/types";
-import { slugify } from "../lib/slugify";
-
-/** Id текущего пользователя ("" — не залогинен). */
-function currentUserId(): string {
-  return String(pb.authStore.record?.id ?? "");
-}
-
-/**
- * Нормализованная форма названия для нечёткого сравнения:
- * транслит + lower-case + без пробелов/дефисов/цифровых разделителей.
- * «Медиаком МК-31» ~ «медиаком мк 31» ~ «mediakom mk31».
- */
-export function normalizeGroupName(name: string): string {
-  return slugify(name).replace(/-/g, "");
-}
-
-/** Случайный invite-код: 8 символов a-z0-9. */
-function makeInviteCode(): string {
-  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
-  let s = "";
-  for (let i = 0; i < 8; i += 1) {
-    s += alphabet[Math.floor(Math.random() * alphabet.length)];
-  }
-  return s;
-}
-
-export interface GroupCandidate {
-  id: string;
-  name: string;
-}
 
 /** Группы, которыми пользователь владеет или в которых состоит. */
 export async function fetchMyGroups(): Promise<Group[]> {
@@ -78,189 +54,105 @@ export async function fetchMyGroups(): Promise<Group[]> {
   return [...byId.values()];
 }
 
-/**
- * Нечёткий поиск СУЩЕСТВУЮЩИХ групп по названию — обязательный шаг
- * перед созданием новой (защита от фрагментации потока). Серверный
- * `~`-матч плюс клиентское сравнение нормализованных форм (ловит
- * «МК 31» ↔ «МК-31» ↔ «мк31», которые сырой `~` пропускает).
- */
-export async function searchSimilarGroups(
-  name: string,
-  limit = 6
-): Promise<GroupCandidate[]> {
-  const query = name.trim();
-  if (query.length < 2) return [];
-  const norm = normalizeGroupName(query);
-
-  const found = new Map<string, Group>();
-
-  try {
-    const contains = await pb.collection("groups").getFullList<Group>({
-      filter: `${FIELDS.groupName} ~ "${query.replace(/["\\]/g, "")}"`,
-      sort: FIELDS.groupName,
-    });
-    for (const g of contains) found.set(g.id, g);
-  } catch {
-    /* ignore — fall through to the normalised pass */
-  }
-
-  if (found.size < limit && norm.length >= 2) {
-    try {
-      const all = await pb
-        .collection("groups")
-        .getFullList<Group>({ sort: FIELDS.groupName });
-      for (const g of all) {
-        const gn = normalizeGroupName(g.name);
-        if (gn.includes(norm) || norm.includes(gn)) found.set(g.id, g);
-      }
-    } catch {
-      /* keep what the contains-pass found */
-    }
-  }
-
-  return [...found.values()]
-    .slice(0, limit)
-    .map((g) => ({ id: g.id, name: g.name }));
+/** Сбросить код: старый перестаёт работать, участники остаются. Только владелец. */
+export async function resetInviteCode(groupId: string): Promise<string> {
+  const r = await pb.send<{ code: string }>(`/api/groups/${groupId}/invite/reset`, { method: "POST" });
+  return r.code;
 }
 
-/** Строку членства текущего пользователя в группе, либо null. */
-async function myMembership(groupId: string): Promise<GroupMember | null> {
-  const uid = currentUserId();
-  if (!uid || !groupId) return null;
-  try {
-    return await pb
-      .collection("group_members")
-      .getFirstListItem<GroupMember>(
-        pb.filter(`${FIELDS.memberGroup} = {:g} && ${FIELDS.memberUser} = {:u}`, {
-          g: groupId,
-          u: uid,
-        })
-      );
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Создать группу. `owner` — текущий пользователь; сразу же
- * создаётся его строка членства.
- */
-export async function createGroup(name: string): Promise<Group> {
-  const uid = currentUserId();
-  if (!uid) throw new Error("Нужно войти, чтобы создать группу.");
-
-  const base = slugify(name) || "group";
-  const rand = Math.random().toString(36).slice(2, 6);
-
-  const group = await pb.collection("groups").create<Group>({
-    [FIELDS.groupName]: name.trim(),
-    [FIELDS.groupSlug]: `${base}-${rand}`,
-    [FIELDS.groupOwner]: uid,
-    [FIELDS.groupInviteCode]: makeInviteCode(),
-  });
-
-  await pb.collection("group_members").create<GroupMember>({
-    [FIELDS.memberGroup]: group.id,
-    [FIELDS.memberUser]: uid,
-  });
-
-  return group;
+/** Передать группу участнику. Только владелец. */
+export async function transferGroup(groupId: string, userId: string): Promise<void> {
+  await pb.send(`/api/groups/${groupId}/transfer`, { method: "POST", body: { user: userId } });
 }
 
 /**
  * Вступить в группу по invite-коду. Идемпотентно: если уже
- * участник — просто возвращает группу.
+ * участник — просто возвращает группу. Идёт через серверный
+ * маршрут `/api/groups/join` (A0.5, 2026-10-18) — найти группу по
+ * коду через коллекцию напрямую больше нельзя (это раскрывало бы
+ * invite_code всех групп любому вошедшему), поиск и создание
+ * строки членства делает хук `pb_hooks/groups_join.pb.js`.
  *
  * @throws если код не найден
  */
-export async function joinByInviteCode(code: string): Promise<Group> {
+export async function joinByInviteCode(code: string): Promise<void> {
   const uid = currentUserId();
   if (!uid) throw new Error("Нужно войти, чтобы вступить в группу.");
 
   const trimmed = code.trim().toLowerCase();
   if (!trimmed) throw new Error("Введите код приглашения.");
 
-  let group: Group;
   try {
-    group = await pb
-      .collection("groups")
-      .getFirstListItem<Group>(
-        pb.filter(`${FIELDS.groupInviteCode} = {:code}`, { code: trimmed })
-      );
+    await pb.send("/api/groups/join", {
+      method: "POST",
+      body: { code: trimmed },
+    });
   } catch {
     throw new Error("Группа с таким кодом не найдена.");
   }
+}
 
-  const existing = await myMembership(group.id);
-  if (!existing) {
-    await pb.collection("group_members").create<GroupMember>({
-      [FIELDS.memberGroup]: group.id,
-      [FIELDS.memberUser]: uid,
-    });
-  }
+/** Участник группы в ростере: строка членства с id, именем и аватаром человека (остальных полей сервер не отдаёт). */
+export interface RosterMember {
+  id: string;
+  user: string;
+  joined_at?: string;
+  preview_enabled?: boolean;
+  expand?: { user?: Pick<User, "id" | "name" | "avatar"> };
+}
 
-  return group;
+interface RosterEntry {
+  id: string;
+  user: { id: string; name?: string; avatar?: string } | null;
+  joined_at?: string;
+  preview_enabled: boolean;
 }
 
 /**
- * Вступить в группу по её id (из результатов fuzzy-поиска). Идемпотентно.
- * Членство создаётся за текущего пользователя — правило это разрешает
- * любому авторизованному.
+ * Ростер группы: строки членства с раскрытым пользователем, по дате
+ * вступления. Идёт через `/api/groups/:id/roster` (A0.5, 2026-10-18):
+ * `users.viewRule` теперь "только свой профиль", поэтому `expand`
+ * на `group_members.user` для чужих строк больше ничего не отдаёт —
+ * хук берёт только name/email, которые нужны экрану «Группа».
  */
-export async function joinGroupById(groupId: string): Promise<void> {
-  const uid = currentUserId();
-  if (!uid || !groupId) throw new Error("Нужно войти, чтобы вступить в группу.");
-  const existing = await myMembership(groupId);
-  if (existing) return;
-  await pb.collection("group_members").create<GroupMember>({
-    [FIELDS.memberGroup]: groupId,
-    [FIELDS.memberUser]: uid,
-  });
-}
-
-/** Ростер группы: строки членства с раскрытым пользователем, по дате вступления. */
-export async function fetchRoster(groupId: string): Promise<GroupMember[]> {
+export async function fetchRoster(groupId: string): Promise<RosterMember[]> {
   if (!groupId) return [];
-  return pb.collection("group_members").getFullList<GroupMember>({
-    filter: pb.filter(`${FIELDS.memberGroup} = {:g}`, { g: groupId }),
-    expand: FIELDS.memberUser,
-    sort: "joined_at",
+  const entries = await pb.send<RosterEntry[]>(`/api/groups/${groupId}/roster`, {
+    method: "GET",
   });
+  return (entries ?? []).map((entry) => ({
+    id: entry.id,
+    user: entry.user?.id ?? "",
+    joined_at: entry.joined_at,
+    preview_enabled: entry.preview_enabled,
+    expand: entry.user ? { user: { id: entry.user.id, name: entry.user.name, avatar: entry.user.avatar } } : undefined,
+  }));
 }
 
-/** Покинуть группу (удалить свою строку членства). */
-export async function leaveGroup(groupId: string): Promise<void> {
-  const mine = await myMembership(groupId);
-  if (mine) await pb.collection("group_members").delete(mine.id);
-}
-
-/**
- * Переключить `preview_enabled` для текущего пользователя в группе —
- * персональное разрешение показывать свои конспекты участникам. Хук
- * `lecture_previews.pb.js` пересоберёт thumbnail-строки.
- */
-export async function setPreviewEnabled(
-  groupId: string,
-  enabled: boolean
-): Promise<void> {
-  const mine = await myMembership(groupId);
-  if (!mine) return;
-  await pb.collection("group_members").update(mine.id, {
-    [FIELDS.memberPreviewEnabled]: enabled,
-  });
+export interface GroupPreview {
+  id: string;
+  name: string;
+  members: number;
+  owner_name: string;
+  is_member: boolean;
 }
 
 /**
- * Thumbnail-превью лекций конкретного автора, видимые текущему
- * пользователю (правило `lecture_previews` = участник той же группы).
- * `content` лекции сюда не входит — только заголовок + короткий фрагмент.
+ * Предпросмотр группы по коду приглашения (экран «Вступить в группу»).
+ * Серверный маршрут `/api/groups/preview` отдаёт только название, число
+ * участников и имя создателя.
+ *
+ * @throws если код не найден
  */
-export async function fetchOwnerPreviews(
-  ownerUserId: string
-): Promise<LecturePreview[]> {
-  if (!ownerUserId) return [];
-  return pb.collection("lecture_previews").getFullList<LecturePreview>({
-    filter: pb.filter(`${FIELDS.previewOwner} = {:o}`, { o: ownerUserId }),
-    sort: "-updated",
-  });
+export async function fetchGroupPreview(code: string): Promise<GroupPreview> {
+  const trimmed = code.trim().toLowerCase();
+  if (!trimmed) throw new Error("Введите код приглашения.");
+  try {
+    return await pb.send<GroupPreview>("/api/groups/preview", {
+      method: "GET",
+      query: { code: trimmed },
+    });
+  } catch {
+    throw new Error("Группа с таким кодом не найдена.");
+  }
 }

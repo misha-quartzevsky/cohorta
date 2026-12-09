@@ -1,4 +1,4 @@
-/* Базовый сброс. Основные стили — в App.css (палитра и бенто-сетка). */
+/* Базовый сброс. Основные стили — в styles/components.css. */
 html,
 body,
 #root {
@@ -10,4 +10,18 @@ body,
 button {
   font-family: inherit;
   color: inherit;
+}
+
+/* A1, 2026-10-18 (раздел 3 инструкции): у кого включено "уменьшить
+   движение" — анимации и переходы практически мгновенны везде,
+   а не только в новых компонентах. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

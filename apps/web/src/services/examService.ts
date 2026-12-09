@@ -14,20 +14,16 @@
  * без него запись не примет.
  */
 
-import { pb } from "../lib/pocketbase";
+import { pb, currentUserId } from "../lib/pocketbase";
 import type {
   Exam,
+  Lecture,
   ExamParticipant,
   ExamTicket,
   TicketStatus,
 } from "../lib/types";
 import type { UploadedImage } from "./lectureService";
 import { FIELDS, ticketAttachmentNames, stripHtml } from "../lib/types";
-
-/** Id текущего пользователя ("" — не залогинен). */
-function currentUserId(): string {
-  return String(pb.authStore.record?.id ?? "");
-}
 
 // ---------------------------------------------------------------------------
 // Экзамен
@@ -91,11 +87,15 @@ export async function fetchExamsForCourses(courseIds: string[]): Promise<Exam[]>
   if (courseIds.length === 0) return [];
   const owner = currentUserId();
   if (!owner) return [];
+  const params: Record<string, string> = { owner };
   const courseFilter = courseIds
-    .map((id) => `${FIELDS.examCourse}="${id}"`)
+    .map((id, i) => {
+      params[`c${i}`] = id;
+      return `${FIELDS.examCourse}={:c${i}}`;
+    })
     .join(" || ");
   return pb.collection("exams").getFullList<Exam>({
-    filter: `(${courseFilter}) && ${FIELDS.examOwner}="${owner}"`,
+    filter: pb.filter(`(${courseFilter}) && ${FIELDS.examOwner}={:owner}`, params),
   });
 }
 
@@ -118,6 +118,8 @@ export interface ExamPayload {
   title?: string;
   /** ISO-дата или "" — поле необязательное. */
   examDate?: string;
+  /** Экзамен группы: id группы, где состоит человек (сервер проверяет членство). */
+  groupId?: string;
 }
 
 /** Создать экзамен для курса. Владелец — текущий пользователь. */
@@ -129,7 +131,8 @@ export async function createExam(payload: ExamPayload): Promise<Exam> {
     [FIELDS.examTitle]: payload.title ?? "",
     [FIELDS.examDate]: payload.examDate ?? "",
     [FIELDS.examOwner]: owner,
-    [FIELDS.examMode]: "solo",
+    [FIELDS.examMode]: payload.groupId ? "group" : "solo",
+    ...(payload.groupId ? { group: payload.groupId } : {}),
   });
 }
 
@@ -209,26 +212,40 @@ export async function fetchTickets(examId: string): Promise<ExamTicket[]> {
 }
 
 /** Один билет по id. */
-export async function getTicket(ticketId: string): Promise<ExamTicket> {
+async function getTicket(ticketId: string): Promise<ExamTicket> {
   return pb.collection("exam_tickets").getOne<ExamTicket>(ticketId);
 }
 
 export interface TicketDraft {
   number: number;
   question: string;
+  /** Необязательный ответ (обычный текст, из формы «Добавить билет»). */
+  answer?: string;
 }
 
-/** Создать билет (пустой ответ, статус `empty`). */
+/** Обычный текст в HTML абзацев (ответ хранится как HTML редактора). */
+function textToHtml(text: string): string {
+  const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return text
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => `<p>${esc(l)}</p>`)
+    .join("");
+}
+
+/** Создать билет (ответ необязательный; без него статус `empty`). */
 export async function createTicket(
   examId: string,
   draft: TicketDraft
 ): Promise<ExamTicket> {
+  const answerHtml = textToHtml(draft.answer ?? "");
   return pb.collection("exam_tickets").create<ExamTicket>({
     [FIELDS.ticketExam]: examId,
     [FIELDS.ticketNumber]: draft.number,
     [FIELDS.ticketQuestion]: draft.question,
-    [FIELDS.ticketAnswer]: "",
-    [FIELDS.ticketStatus]: "empty",
+    [FIELDS.ticketAnswer]: answerHtml,
+    [FIELDS.ticketStatus]: statusForAnswer(answerHtml, "empty"),
   });
 }
 
@@ -332,5 +349,19 @@ export async function fetchTicketsForLecture(
     filter: pb.filter(`${FIELDS.ticketSources} ~ {:id}`, { id: lectureId }),
     expand: `${FIELDS.ticketExam}.${FIELDS.examCourse}`,
     sort: FIELDS.ticketNumber,
+  });
+}
+
+/**
+ * Чужие лекции, открытые текущему человеку (`lectures.listRule` отдаёт их
+ * только при выданном доступе) — вкладка «Открытые мне» в окне привязки.
+ */
+export async function fetchLecturesOpenedToMe(): Promise<Lecture[]> {
+  const me = currentUserId();
+  if (!me) return [];
+  return pb.collection("lectures").getFullList<Lecture>({
+    filter: pb.filter(`${FIELDS.lectureOwner} != {:me}`, { me }),
+    expand: "field",
+    sort: "-updated",
   });
 }

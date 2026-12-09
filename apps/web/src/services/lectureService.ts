@@ -7,17 +7,14 @@
  * `lectures` collection.
  */
 
-import { pb } from "../lib/pocketbase";
+import { pb, currentUserId } from "../lib/pocketbase";
+import { moveToTrash } from "./trashService";
 import type { Lecture } from "../lib/types";
 import { FIELDS, lectureFiles } from "../lib/types";
 import { slugify } from "../lib/slugify";
+import { todayStr } from "../lib/localDate";
 import { uniqueSlugForCollection } from "./genericService";
 import { applyLectureTags } from "./tagService";
-
-/** Id текущего пользователя ("" — не залогинен). */
-function currentUserId(): string {
-  return String(pb.authStore.record?.id ?? "");
-}
 
 /**
  * Fetch a single lecture by its PocketBase ID.
@@ -25,8 +22,8 @@ function currentUserId(): string {
  * @param lectureId — PocketBase record ID
  * @returns Resolves to the Lecture record.
  */
-export async function fetchLecture(lectureId: string): Promise<Lecture> {
-  return pb.collection("lectures").getOne<Lecture>(lectureId);
+export async function fetchLecture(lectureId: string, expand?: string): Promise<Lecture> {
+  return pb.collection("lectures").getOne<Lecture>(lectureId, expand ? { expand } : undefined);
 }
 
 /**
@@ -38,7 +35,7 @@ export async function fetchLecture(lectureId: string): Promise<Lecture> {
  */
 export async function fetchLectures(courseId: string): Promise<Lecture[]> {
   return pb.collection("lectures").getFullList<Lecture>({
-    filter: `${FIELDS.lectureCourse}="${courseId}"`,
+    filter: pb.filter(`${FIELDS.lectureCourse}={:c}`, { c: courseId }),
     sort: "-created",
   });
 }
@@ -54,12 +51,40 @@ export async function fetchLectures(courseId: string): Promise<Lecture[]> {
 export async function fetchRecentLectures(
   limit: number = 10
 ): Promise<Lecture[]> {
+  const options = { sort: "-updated", filter: "", expand: "field" };
+  // Первые `limit` записей одним запросом; PocketBase отдаёт не больше 500 на страницу.
+  if (limit <= MAX_PAGE) return (await pb.collection("lectures").getList<Lecture>(1, limit, options)).items;
+  return (await pb.collection("lectures").getFullList<Lecture>(options)).slice(0, limit);
+}
+
+const MAX_PAGE = 500;
+
+/** Метаданные недавних лекций без текста (`content`): счётчики, активность, привязка к предметам. */
+export type LectureMeta = Pick<Lecture, "id" | "created" | "updated" | "field">;
+
+export async function fetchRecentLectureMeta(limit: number = 10): Promise<LectureMeta[]> {
+  const options = { sort: "-updated", filter: "", fields: "id,created,updated,field" };
+  if (limit <= MAX_PAGE) return (await pb.collection("lectures").getList<LectureMeta>(1, limit, options)).items;
+  return (await pb.collection("lectures").getFullList<LectureMeta>(options)).slice(0, limit);
+}
+
+/**
+ * Все лекции пользователя (B2, «Все лекции») — то же, что
+ * `fetchRecentLectures`, но без отреза по лимиту и с сортировкой по
+ * дате пары/создания (новые выше), а не по последней правке.
+ */
+export async function fetchAllLectures(options: { content?: boolean } = {}): Promise<Lecture[]> {
   return pb.collection("lectures").getFullList<Lecture>({
-    sort: "-updated",
+    sort: "-lecture_date,-created",
     filter: "",
     expand: "field",
-  }).then((items) => items.slice(0, limit));
+    // Без текста: все поля, кроме `content` (PocketBase не умеет «всё кроме»).
+    ...(options.content === false ? { fields: LECTURE_FIELDS_NO_CONTENT } : {}),
+  });
 }
+
+const LECTURE_FIELDS_NO_CONTENT =
+  "id,collectionId,collectionName,created,updated,deleted_at,title,slug,field,file,group,owner,slot,lecture_date,number,expand";
 
 /**
  * Create a brand-new lecture inside a course.
@@ -115,6 +140,27 @@ export async function createUnassignedLecture(
 }
 
 /**
+ * Новая лекция без предмета («Черновики»): «Лекция N» (N = max number среди черновиков + 1)
+ * с сегодняшней датой. Сохраняется сразу, дальше работает автосохранение редактора.
+ */
+export async function createDraftLecture(): Promise<Lecture> {
+  const drafts = await pb.collection("lectures").getFullList<Lecture>({
+    filter: `${FIELDS.lectureCourse} = ""`,
+    fields: "number",
+  });
+  const number = drafts.reduce((m, l) => (typeof l.number === "number" && l.number > m ? l.number : m), 0) + 1;
+  const title = `Лекция ${number}`;
+  return pb.collection("lectures").create<Lecture>({
+    [FIELDS.lectureTitle]: title,
+    [FIELDS.lectureContent]: "",
+    [FIELDS.lectureOwner]: currentUserId(),
+    [FIELDS.lectureDate]: todayStr(),
+    [FIELDS.lectureNumber]: number,
+    [FIELDS.lectureSlug]: await uniqueSlugForCollection("lectures", FIELDS.lectureSlug, slugify(title) || "lecture"),
+  });
+}
+
+/**
  * Update an existing lecture's title, content and tags.
  *
  * A missing slug is generated lazily (legacy records).
@@ -157,12 +203,13 @@ export async function updateLecture(
 }
 
 /**
- * Delete a lecture by ID.
+ * Положить лекцию в корзину (B6): она пропадает из списков и для тех, кому
+ * открыт доступ, и 30 дней ждёт восстановления (services/trashService.ts).
  *
  * @param id — PocketBase record ID
  */
 export async function deleteLecture(id: string): Promise<void> {
-  await pb.collection("lectures").delete(id);
+  await moveToTrash("lecture", id);
 }
 
 /**
@@ -184,23 +231,6 @@ export async function showLectureToGroup(
 export async function hideLectureFromGroup(lectureId: string): Promise<Lecture> {
   return pb.collection("lectures").update<Lecture>(lectureId, {
     [FIELDS.lectureGroup]: "",
-  });
-}
-
-/**
- * Assign an (unassigned) lecture to a course by updating
- * its course foreign-key field.
- *
- * @param lectureId — PocketBase record ID of the lecture
- * @param courseId  — target course ID (or "" to unassign)
- * @returns The updated Lecture record.
- */
-export async function assignLecture(
-  lectureId: string,
-  courseId: string
-): Promise<Lecture> {
-  return pb.collection("lectures").update<Lecture>(lectureId, {
-    [FIELDS.lectureCourse]: courseId,
   });
 }
 
@@ -308,23 +338,4 @@ export async function uploadLectureImages(
       name,
       url: pb.files.getURL(updated, name),
     }));
-}
-
-/**
- * Удаляет файлы из поля `file` лекции (например, осиротевшие картинки/аудио
- * после того, как пользователь вырезал соответствующий блок из текста).
- *
- * @param lecture — запись лекции (используется только id)
- * @param names    — имена файлов, которые нужно удалить
- */
-export async function deleteLectureFiles(
-  lecture: Lecture,
-  names: string[]
-): Promise<void> {
-  if (!names.length) return;
-  const fresh = await pb.collection("lectures").getOne<Lecture>(lecture.id);
-  const remaining = lectureFiles(fresh).filter((name) => !names.includes(name));
-  await pb.collection("lectures").update<Lecture>(fresh.id, {
-    [FIELDS.lectureFile]: remaining,
-  });
 }

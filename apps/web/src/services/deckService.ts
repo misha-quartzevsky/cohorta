@@ -7,7 +7,7 @@
  * collections (the flashcards module).
  */
 
-import { pb } from "../lib/pocketbase";
+import { pb, currentUserId } from "../lib/pocketbase";
 import type { Deck, DeckCard } from "../lib/types";
 import {
   FIELDS,
@@ -15,11 +15,6 @@ import {
 } from "../lib/types";
 import { slugify } from "../lib/slugify";
 import { uniqueSlugForCollection, fetchBySlug } from "./genericService";
-
-/** Id текущего пользователя ("" — не залогинен). */
-function currentUserId(): string {
-  return String(pb.authStore.record?.id ?? "");
-}
 
 /** Fetch all decks, most-recently-updated first. */
 export async function fetchDecks(limit: number = 0): Promise<Deck[]> {
@@ -66,7 +61,16 @@ export async function fetchAllCards(): Promise<DeckCard[]> {
   return pb.collection("deck_cards").getFullList<DeckCard>();
 }
 
+/**
+ * Необязательная связь колоды с предметом (`decks.subject`). Поля в базе пока нет:
+ * миграция лежит в pocketbase/pb_migrations_pending и ждёт «ок» владелицы.
+ * Пока флаг выключен, в форме «Новая колода» нет поля «Предмет», а в запись оно не пишется.
+ */
+export const DECK_SUBJECT_SUPPORTED = false;
+
 export interface DeckPayload {
+  /** Только при DECK_SUBJECT_SUPPORTED. */
+  subject?: string;
   title: string;
   description?: string;
   color?: string;
@@ -86,6 +90,7 @@ export async function createDeck(payload: DeckPayload): Promise<Deck> {
       FIELDS.deckSlug,
       slugify(payload.title) || "deck"
     ),
+    ...(DECK_SUBJECT_SUPPORTED && payload.subject ? { subject: payload.subject } : {}),
   });
 }
 
@@ -119,12 +124,14 @@ export async function deleteDeck(deckId: string): Promise<void> {
 export async function createDeckCard(
   deckId: string,
   front: string,
-  back: string
+  back: string,
+  lectureId?: string
 ): Promise<DeckCard> {
   return pb.collection("deck_cards").create<DeckCard>({
     [FIELDS.deckCardDeck]: deckId,
     [FIELDS.deckCardFront]: front,
     [FIELDS.deckCardBack]: back,
+    ...(lectureId ? { lecture: lectureId } : {}),
   });
 }
 
@@ -156,6 +163,15 @@ export async function persistDeckCardOrder(orderedIds: string[]): Promise<void> 
     );
   } catch (e) {
     console.warn("Не удалось сохранить порядок карточек:", e);
+  }
+}
+
+/** Поставить карточку на место `position` (best-effort, как persistDeckCardOrder). */
+export async function setDeckCardPosition(cardId: string, position: number): Promise<void> {
+  try {
+    await pb.collection("deck_cards").update(cardId, { [FIELDS.deckCardPosition]: position });
+  } catch (e) {
+    console.warn("Не удалось сохранить место карточки:", e);
   }
 }
 
