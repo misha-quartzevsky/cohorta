@@ -15,6 +15,7 @@
  *   /note/:lectureSlug(+/edit)                 → unassigned notes (no semester)
  */
 
+import React from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 
 import Dashboard from "./pages/Dashboard";
@@ -45,6 +46,7 @@ import LoadingState from "./components/LoadingState";
 import ErrorBanner from "./components/ErrorBanner";
 import Header from "./components/Header";
 import { useAuth } from "./hooks/useAuth";
+import { createPeriod } from "./services/semesterService";
 import LoginPage from "./pages/auth/LoginPage";
 import PolicyPage from "./pages/auth/PolicyPage";
 import { ResetEntryPage, ResetNewPasswordPage } from "./pages/auth/ResetPages";
@@ -100,23 +102,67 @@ function HomeRedirect() {
     }
     // Онбординг пройден, но периодов нет: сбой загрузки или все удалены.
     // НЕ уводим в /onboarding (его гейт вернёт сюда → бесконечный цикл) —
-    // показываем состояние с повтором.
+    // показываем форму создания первого периода.
+    const [name, setName] = React.useState("");
+    const [creating, setCreating] = React.useState(false);
+    const [createError, setCreateError] = React.useState("");
+
+    const order = semesters.length + 1;
+
+    const handleCreate = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!name.trim()) return;
+      setCreating(true);
+      setCreateError("");
+
+      try {
+        const created = await createPeriod({
+          label: name.trim(),
+          order,
+          type: "semester",
+        });
+        await refetch();
+        navigate(`/s/${semesterSlug(created)}`, { replace: true });
+      } catch (err) {
+        setCreateError(err instanceof Error ? err.message : "Не удалось создать период.");
+        setCreating(false);
+      }
+    };
+
     return (
       <>
         <Header crumbs={[{ label: "Рабочий стол" }]} />
         <div className="page">
-          {error ? (
+          {createError && <ErrorBanner message={createError} />}
+          {error && !createError && (
             <ErrorBanner message="Не удалось загрузить учебные периоды. Проверьте соединение." />
-          ) : (
-            <div className="empty">У вас пока нет учебных периодов.</div>
           )}
+          <form className="empty" onSubmit={handleCreate} style={{ display: "flex", flexDirection: "column", gap: "0.75rem", maxWidth: "420px" }}>
+            <label style={{ fontSize: "1rem", color: "var(--c-muted)" }}>Название первого периода</label>
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Например, 1 семестр"
+              className="field"
+              disabled={creating}
+              autoFocus
+            />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={creating || !name.trim()}
+            >
+              {creating ? "Создаётся…" : "Создать период"}
+            </button>
+          </form>
           <button
             type="button"
-            className="btn btn-primary"
-            style={{ marginTop: "1rem" }}
+            className="btn btn-outline"
+            style={{ marginTop: "1rem", alignSelf: "flex-start" }}
             onClick={() => void refetch()}
           >
-            Обновить
+            Попробовать ещё раз
           </button>
         </div>
       </>
